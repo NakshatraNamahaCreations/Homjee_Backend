@@ -173,7 +173,20 @@ const bookingDetailsSchema = new mongoose.Schema(
     paidAmount: { type: Number, default: 0 }, // total paid so far
     amountYetToPay: { type: Number, default: 0 },
     bookingAmount: Number, // initial payment from website
-    refundAmount: Number, // New field
+    refundAmount: Number, // running total of all refunds
+    // #1a/#1b — when the last refund was recorded. Was written by the cancel
+    // handlers but missing from the schema, so Mongoose silently dropped it.
+    refundedAt: Date,
+    // #1a/#1b — one entry per refund, so the money dashboard can show each
+    // refund as its own paid-list row on the day it was actually made.
+    refunds: [
+      {
+        _id: false,
+        amount: { type: Number, required: true },
+        at: { type: Date, default: Date.now },
+        source: { type: String }, // admin_refund | admin_cancel | cancel_approval | edit
+      },
+    ],
     cancelApprovedAt: Date,
     hasLeadLocked: Boolean,
     // 💳 Payment method (last used)

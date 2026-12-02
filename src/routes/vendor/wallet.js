@@ -7,6 +7,13 @@ const VendorTransaction = require("../../models/vendor/wallet");
 const { getRazorpayClient } = require("../../payments/razorpay.client");
 const { verifyRazorpaySignature } = require('../../payments/razorpay.util');
 const VendorWalletPaymentLink = require("../../models/vendor/VendorWalletPaymentLink");
+const { sendWhatsAppTemplate } = require("../../helpers/finbiteWhatsapp");
+
+// #2 — Buy Coins links are valid for 24 hours from creation (was: until
+// 11:59 PM IST the same day) and are sent to the vendor on WhatsApp using the
+// same "payment link" template as admin manual payment links.
+const RECHARGE_LINK_TTL_MS = 24 * 60 * 60 * 1000;
+const RECHARGE_LINK_TEMPLATE = "payment_link_request";
 const router = express.Router();
 
 
@@ -259,7 +266,9 @@ router.put("/send-recharge-link/:vendorId/payment-link", async (req, res) => {
     ) {
       return res.status(400).json({
         status: "fail",
-        message: "A link is already active until 11:59 PM.",
+        message: `A payment link is already active until ${new Date(
+          existing.wallet.linkExpiry,
+        ).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })}.`,
       });
     }
 
@@ -269,7 +278,7 @@ router.put("/send-recharge-link/:vendorId/payment-link", async (req, res) => {
     const randomRef = Math.floor(100000 + Math.random() * 900000); // 6 digit
     const generatedLink = `${paymentLink}?vendorId=${vendorId}&ref=${randomRef}`;
 
-    const expiry = getTodayEndOfDayIST();
+    const expiry = new Date(Date.now() + RECHARGE_LINK_TTL_MS);
 
     /* ===============================
            UPDATE WALLET OBJECT
@@ -285,6 +294,25 @@ router.put("/send-recharge-link/:vendorId/payment-link", async (req, res) => {
       { $set: update },
       { new: true, runValidators: true },
     );
+
+    // #2 — WhatsApp the link to the vendor (Pay Now button opens the
+    // wallet-recharge page). Best-effort: the link is still generated if
+    // WhatsApp fails.
+    try {
+      const phone = updated?.vendor?.mobileNumber;
+      if (phone) {
+        const payPath = generatedLink.replace(/^https?:\/\/[^/]+\//, "");
+        await sendWhatsAppTemplate(String(phone), RECHARGE_LINK_TEMPLATE, {
+          bodyParams: [
+            updated?.vendor?.vendorName || "there",
+            String(WALLET_PLAN.totalPaid),
+          ],
+          buttons: [{ type: "button", sub_type: "url", text: payPath }],
+        });
+      }
+    } catch (e) {
+      console.error("[send-recharge-link] WA payment link failed:", e?.message);
+    }
 
     return res.status(200).json({
       status: "success",

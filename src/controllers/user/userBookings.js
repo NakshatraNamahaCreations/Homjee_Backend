@@ -195,6 +195,27 @@ function generateBookingId() {
   return `HJ-${dateStr}-${rand}`;
 }
 
+// #1a/#1b — append one refund to the bookingDetails.refunds ledger. When a
+// booking already carried a refund total from before the ledger existed, that
+// older amount is first logged as a "legacy" entry (dated at cancelApprovedAt
+// when known, otherwise null → the dashboard falls back to the booking date),
+// so the ledger always sums to bookingDetails.refundAmount.
+function pushRefundEntry(d, amount, source, prevTotal = 0) {
+  const amt = Number(amount) || 0;
+  if (!d || amt <= 0) return;
+  if (!Array.isArray(d.refunds)) d.refunds = [];
+  const logged = d.refunds.reduce((s, r) => s + Number(r?.amount || 0), 0);
+  const missing = Number(prevTotal || 0) - logged;
+  if (missing > 0) {
+    d.refunds.push({
+      amount: missing,
+      at: d.cancelApprovedAt || null,
+      source: "legacy",
+    });
+  }
+  d.refunds.push({ amount: amt, at: new Date(), source });
+}
+
 function generateOTP() {
   return crypto.randomInt(1000, 10000);
   // return Math.floor(1000 + Math.random() * 10000).toString();
@@ -2633,28 +2654,58 @@ exports.getMoneyDashboard = async (req, res) => {
         });
       });
 
-      // -- refund --
-      const refund = Number(bd.refundAmount || 0);
-      if (refund > 0) {
-        const when = bd.cancelApprovedAt || bd.refundedAt || b.updatedAt || b.createdAt;
-        if (passDate(when)) {
-          totalSales -= refund;
-          paid.push({
-            type: "refund",
-            invoiceNumber: `REF-${bookingId || mongoId.slice(-6)}`,
-            amount: -refund,
-            dateTime: when,
-            customerName: custName,
-            bookingId,
-            bookingMongoId: mongoId,
-            paymentId: "Refund",
-            vendor,
-            remark: "Refund",
-            service: svc,
-            city: cty,
-          });
-        }
+      // -- refunds --
+      // #1a/#1b: one paid-list row per refund, dated when that refund was
+      // made (bookingDetails.refunds ledger). Previously a booking produced a
+      // single row for its cumulative refundAmount, dated at the booking's
+      // last update (refundedAt was missing from the schema and never
+      // saved), so refunds on ongoing HP projects and DC jobs drifted out of
+      // the selected date range or merged into one row. Any part of the total
+      // not in the ledger (refunds from before it existed, or a total edited
+      // down) is shown as one extra adjustment row so Total Sales still nets
+      // exactly bookingDetails.refundAmount.
+      const refundTotal = Number(bd.refundAmount || 0);
+      const refundLedger = (Array.isArray(bd.refunds) ? bd.refunds : []).filter(
+        (r) => Number(r?.amount) > 0,
+      );
+      // Bookings have no root timestamps (updatedAt/createdAt are undefined),
+      // so older refunds had NO date and vanished whenever a date filter was
+      // applied. createdDate always exists, so it is the last fallback.
+      const legacyWhen =
+        bd.refundedAt ||
+        bd.cancelApprovedAt ||
+        b.updatedAt ||
+        b.createdAt ||
+        b.createdDate;
+      const refundRows = refundLedger.map((r) => ({
+        amount: Number(r.amount),
+        at: r.at || legacyWhen,
+      }));
+      const ledgerSum = refundRows.reduce((s, r) => s + r.amount, 0);
+      const unlogged = refundTotal - ledgerSum;
+      if (Math.abs(unlogged) > 0.001 && (refundTotal > 0 || ledgerSum > 0)) {
+        refundRows.push({ amount: unlogged, at: legacyWhen });
       }
+      refundRows.forEach((r, idx) => {
+        if (!passDate(r.at)) return;
+        totalSales -= r.amount;
+        paid.push({
+          type: "refund",
+          invoiceNumber: `REF-${bookingId || mongoId.slice(-6)}${
+            refundRows.length > 1 ? `-${idx + 1}` : ""
+          }`,
+          amount: -r.amount,
+          dateTime: r.at,
+          customerName: custName,
+          bookingId,
+          bookingMongoId: mongoId,
+          paymentId: "Refund",
+          vendor,
+          remark: "Refund",
+          service: svc,
+          city: cty,
+        });
+      });
 
       // -- outstanding / pending for this booking --
       // #6c: a House Painting lead only belongs in the pending list once the
@@ -2767,12 +2818,30 @@ exports.getMoneyDashboard = async (req, res) => {
       context: "coins",
       "payment.status": "Paid",
     }).lean();
+    // #1c/#1d: coin purchases are real money received, so they now count
+    // toward Total Sales (and the online/cash split), not only "Income from
+    // Coins". With a specific service selected, only coins bought by vendors
+    // of that service are counted, so the filtered Total Sales stays correct.
+    const vendorSvcLabel = (st) => {
+      const s = norm(st);
+      if (s.includes("paint")) return "House Painting";
+      if (s.includes("clean")) return "Deep Cleaning";
+      return "";
+    };
+    const coinServiceMatches = (vendorSvc) =>
+      !service || service === "All Services" || norm(vendorSvc) === norm(service);
+
     for (const m of coinManuals) {
       if (!cityMatches(m.city)) continue;
+      // Manual coin sales carry the service chosen on the admin form.
+      if (!coinServiceMatches(m.service)) continue;
       const when = m.payment?.paidAt || m.createdAt;
       if (!passDate(when)) continue;
       const amt = Number(m.amount || 0);
       incomeFromCoins += amt;
+      totalSales += amt;
+      if (m.payment?.method === "Cash") cashPayment += amt;
+      else onlinePayment += amt;
       paid.push({
         type: "coins_sold",
         invoiceNumber: `COIN-${String(m._id).slice(-6)}`,
@@ -2792,25 +2861,42 @@ exports.getMoneyDashboard = async (req, res) => {
       transactionType: "wallet recharge",
       type: "added",
     }).lean();
+    // Vendor app Buy Coins: look up each vendor so the row shows who bought
+    // and the city/service filters apply (they were ignored before).
+    const rechargeVendorIds = [
+      ...new Set(walletRecharges.map((w) => String(w.vendorId || "")).filter(Boolean)),
+    ];
+    const rechargeVendors = rechargeVendorIds.length
+      ? await vendorAuthSchema
+          .find({ _id: { $in: rechargeVendorIds } }, { vendor: 1 })
+          .lean()
+      : [];
+    const vendorById = new Map(rechargeVendors.map((v) => [String(v._id), v.vendor || {}]));
+
     for (const w of walletRecharges) {
-      const when = w.createdAt || w.date;
+      const when = w.createdAt || w.at || w.date;
       if (!passDate(when)) continue;
+      const v = vendorById.get(String(w.vendorId)) || {};
+      if (!cityMatches(v.city)) continue;
+      if (!coinServiceMatches(vendorSvcLabel(v.serviceType))) continue;
       const money = Number(w.totalPaid || 0);
       incomeFromCoins += money;
+      totalSales += money;
+      onlinePayment += money; // Razorpay
       coinsSold += Number(w.coin || 0);
       paid.push({
         type: "coins_sold",
         invoiceNumber: `COIN-${String(w._id).slice(-6)}`,
         amount: money,
         dateTime: when,
-        customerName: "",
+        customerName: v.vendorName || "",
         bookingId: "Coins",
         bookingMongoId: null,
-        paymentId: "",
-        vendor: "",
+        paymentId: w.providerRef || "",
+        vendor: v.vendorName || "",
         remark: `${Number(w.coin || 0)} coins`,
         service: "Coins",
-        city: "",
+        city: v.city || "",
       });
     }
 
@@ -6260,6 +6346,8 @@ exports.recordAdminRefund = async (req, res) => {
 
     const newRefundTotal = already + amt;
     d.refundAmount = newRefundTotal;
+    d.refundedAt = new Date();
+    pushRefundEntry(d, amt, "admin_refund", already);
     // Reflect the refund in payment status without touching booking status.
     d.paymentStatus =
       newRefundTotal >= paid ? "Refunded" : "Partial Payment";
@@ -6362,6 +6450,7 @@ exports.bookingCancelledbyAdmin = async (req, res) => {
       d.refundAmount = newTotal;
       d.paymentStatus = newTotal >= paid ? "Refunded" : "Partial Payment";
       d.refundedAt = new Date();
+      pushRefundEntry(d, applied, "admin_cancel", alreadyRefunded);
     }
 
     d.cancelApprovedAt = new Date();
@@ -6506,10 +6595,15 @@ exports.approveCancelRequestAndRefund = async (req, res) => {
     // ===============================
     // REFUND LOGIC
     // ===============================
-    if (refundAmount > 0) {
-      d.refundAmount = refundAmount;
+    if (Number(refundAmount) > 0) {
+      // This endpoint sets the refund TOTAL; log only the increase as a new
+      // ledger entry so the money dashboard never double-counts.
+      const prevTotal = Number(d.refundAmount || 0);
+      const newTotal = Number(refundAmount);
+      d.refundAmount = newTotal;
       d.paymentStatus = "Refunded";
       d.refundedAt = new Date();
+      pushRefundEntry(d, newTotal - prevTotal, "cancel_approval", prevTotal);
     }
     d.hasLeadLocked = cancelRequestedBy === "vendor" ? true : false;
     d.cancelApprovedAt = new Date();
@@ -9183,7 +9277,17 @@ exports.updateUserBooking = async (req, res) => {
         booking.bookingDetails.finalTotal = incomingFinalTotal;
       }
       if (bookingDetails.refundAmount !== undefined) {
+        const prevRefund = n(booking.bookingDetails.refundAmount);
         booking.bookingDetails.refundAmount = incomingRefundAmount;
+        if (incomingRefundAmount > prevRefund) {
+          booking.bookingDetails.refundedAt = new Date();
+          pushRefundEntry(
+            booking.bookingDetails,
+            incomingRefundAmount - prevRefund,
+            "edit",
+            prevRefund,
+          );
+        }
       }
       if (bookingDetails.bookingAmount !== undefined) {
         booking.bookingDetails.bookingAmount = incomingBookingAmount;
