@@ -403,6 +403,10 @@ const userBookingSchema = new mongoose.Schema({
   // booking, so the cron never sends the same one twice. Keys are the
   // follow-up ids from whatsappFollowupCron (e.g. enquiryFollowup1).
   waFollowups: { type: Object, default: {} },
+  // Pending points #10b — set when a returning customer's open enquiry is
+  // reused, so the enquiry follow-ups restart from that moment instead of
+  // the (old) createdDate. createdDate itself is never changed.
+  enquiryRefreshedAt: Date,
   invitedVendors: [invitedVendorSchema],
   vendorRatingUrl: String,
   leadReminder: leadReminderSchema,

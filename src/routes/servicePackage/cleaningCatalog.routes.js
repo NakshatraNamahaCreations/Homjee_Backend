@@ -2,6 +2,10 @@
 const express = require("express");
 const CleaningCatalogConfig = require("../../models/servicePackage/CleaningCatalogConfig.js");
 const { validateCatalogUpdate } = require("../../helpers/validateCatalogUpdate.js");
+const {
+  getCurrentCityIds,
+  pickCityConfig,
+} = require("../../helpers/dcCityConfig.js");
 
 const router = express.Router();
 
@@ -47,6 +51,13 @@ router.get("/cleaning-catalog/fetch", async (req, res) => {
     let filteredData = doc.data || {};
 
     if (city) {
+      // Pending points #3i — alias-aware city match, and each package is
+      // returned with ONLY the entry to use for this city (the live city's
+      // entry, i.e. the price last saved on the admin Product page). The
+      // website took the first same-name entry, which was a stale one left
+      // from a deleted city, so price updates never showed. Without a city
+      // (admin catalog editors) the raw document is returned unchanged.
+      const currentIds = await getCurrentCityIds();
       const nextData = {};
 
       Object.keys(filteredData).forEach((categoryKey) => {
@@ -54,15 +65,13 @@ router.get("/cleaning-catalog/fetch", async (req, res) => {
           ? filteredData[categoryKey]
           : [];
 
-        const matchedPackages = packages.filter((pkg) => {
+        const matchedPackages = [];
+        packages.forEach((pkg) => {
           try {
-            return Array.isArray(pkg.cityConfigs)
-              ? pkg.cityConfigs.some(
-                (cfg) => String(cfg.city || "").trim().toLowerCase() === city
-              )
-              : false;
+            const cfg = pickCityConfig(pkg?.cityConfigs, city, currentIds);
+            if (cfg) matchedPackages.push({ ...pkg, cityConfigs: [cfg] });
           } catch (e) {
-            return false;
+            // skip malformed package
           }
         });
 
@@ -101,6 +110,7 @@ router.get("/fetching-packages/catalog/by-city", async (req, res) => {
     }
 
     const cityName = city.trim().toLowerCase();
+    const currentIds = await getCurrentCityIds();
 
     const configDoc = await CleaningCatalogConfig.findOne({
       serviceType: "deep_cleaning",
@@ -120,8 +130,11 @@ router.get("/fetching-packages/catalog/by-city", async (req, res) => {
       const packages = Array.isArray(data[category]) ? data[category] : [];
 
       packages.forEach((pkg) => {
-        const matchedCityConfig = (pkg.cityConfigs || []).find(
-          (cfg) => cfg?.city?.trim().toLowerCase() === cityName
+        // Pending points #3 — live city's entry first (see dcCityConfig).
+        const matchedCityConfig = pickCityConfig(
+          pkg.cityConfigs,
+          cityName,
+          currentIds,
         );
 
         if (matchedCityConfig) {

@@ -200,7 +200,7 @@ function generateBookingId() {
 // older amount is first logged as a "legacy" entry (dated at cancelApprovedAt
 // when known, otherwise null → the dashboard falls back to the booking date),
 // so the ledger always sums to bookingDetails.refundAmount.
-function pushRefundEntry(d, amount, source, prevTotal = 0) {
+function pushRefundEntry(d, amount, source, prevTotal = 0, fallbackAt = null) {
   const amt = Number(amount) || 0;
   if (!d || amt <= 0) return;
   if (!Array.isArray(d.refunds)) d.refunds = [];
@@ -209,7 +209,9 @@ function pushRefundEntry(d, amount, source, prevTotal = 0) {
   if (missing > 0) {
     d.refunds.push({
       amount: missing,
-      at: d.cancelApprovedAt || null,
+      // Pending points #1 — a FIXED date (cancel date, else booking date),
+      // never the latest refund's date, so this row never moves again.
+      at: d.cancelApprovedAt || fallbackAt || null,
       source: "legacy",
     });
   }
@@ -950,6 +952,28 @@ exports.createEnquiryLead = async (req, res) => {
       const newName = (customer.name || "").trim();
       if (newName && newName !== existing?.customer?.name) {
         patch["customer.name"] = newName;
+      }
+      // Pending points #10b — the customer came back, so restart the enquiry
+      // follow-ups from now. Without this a reused enquiry kept its old
+      // createdDate, was already past every follow-up window, and the
+      // customer never got the follow-up messages. Only once the earlier
+      // round is over (48 h, the last window), so a quick re-visit doesn't
+      // re-send the 5-minute message.
+      const lastAnchor = new Date(
+        existing.enquiryRefreshedAt || existing.createdDate || 0,
+      ).getTime();
+      if (Date.now() - lastAnchor > 48 * 60 * 60 * 1000) {
+        patch.enquiryRefreshedAt = new Date();
+        const fu = { ...(existing.waFollowups || {}) };
+        [
+          "enquiryFollowup1",
+          "enquiryFollowup2",
+          "enquiryFollowup3",
+          "dcEnquiryFollowup1",
+          "dcEnquiryFollowup2",
+          "dcEnquiryFollowup3",
+        ].forEach((k) => delete fu[k]);
+        patch.waFollowups = fu;
       }
       if (Object.keys(patch).length) {
         await UserBooking.updateOne({ _id: existing._id }, { $set: patch });
@@ -2671,12 +2695,10 @@ exports.getMoneyDashboard = async (req, res) => {
       // Bookings have no root timestamps (updatedAt/createdAt are undefined),
       // so older refunds had NO date and vanished whenever a date filter was
       // applied. createdDate always exists, so it is the last fallback.
-      const legacyWhen =
-        bd.refundedAt ||
-        bd.cancelApprovedAt ||
-        b.updatedAt ||
-        b.createdAt ||
-        b.createdDate;
+      // Pending points #1 — undated (pre-ledger) refunds use a date that never
+      // changes. refundedAt was used before, but every NEW refund overwrites
+      // it, which moved the older refund rows to the new refund's date.
+      const legacyWhen = bd.cancelApprovedAt || b.createdDate;
       const refundRows = refundLedger.map((r) => ({
         amount: Number(r.amount),
         at: r.at || legacyWhen,
@@ -2691,8 +2713,11 @@ exports.getMoneyDashboard = async (req, res) => {
         totalSales -= r.amount;
         paid.push({
           type: "refund",
+          // Stable numbering: the first refund is always REF-<id>, later ones
+          // -2, -3… (the ledger is append-only), so adding a refund never
+          // renames the earlier rows.
           invoiceNumber: `REF-${bookingId || mongoId.slice(-6)}${
-            refundRows.length > 1 ? `-${idx + 1}` : ""
+            idx > 0 ? `-${idx + 1}` : ""
           }`,
           amount: -r.amount,
           dateTime: r.at,
@@ -4174,12 +4199,16 @@ exports.getOverallPerformance = async (req, res) => {
         let cancelled = 0;
         let completed = 0;
         let gsv = 0;
+        let hiredGsv = 0; // Pending points #6 — GSV of hired leads only
         for (const l of batch) {
           // Every lead here is one this vendor took (assigned), so it is by
           // definition responded-to.
           responded++;
           if (surveyAt(l)) survey++;
-          if (isHired(l)) hired++;
+          if (isHired(l)) {
+            hired++;
+            hiredGsv += projectTotal(l);
+          }
           const ot = onTimeStatus(l);
           if (ot !== null) {
             started++;
@@ -4207,6 +4236,10 @@ exports.getOverallPerformance = async (req, res) => {
           started,
           completed, // DC projects completed (final payment received)
           gsv: parseFloat(gsv.toFixed(2)),
+          // Pending points #6 — Avg GSV = total GSV of hired projects ÷ number
+          // of hirings (the table showed the plain sum over all leads).
+          hiredGsv: parseFloat(hiredGsv.toFixed(2)),
+          avgGsv: hired ? parseFloat((hiredGsv / hired).toFixed(2)) : 0,
           responseRate: pct(responded, total),
           surveyRate: pct(survey, total), // denominator = total leads (spec)
           hiringRate: pct(hired, total),
@@ -6347,7 +6380,7 @@ exports.recordAdminRefund = async (req, res) => {
     const newRefundTotal = already + amt;
     d.refundAmount = newRefundTotal;
     d.refundedAt = new Date();
-    pushRefundEntry(d, amt, "admin_refund", already);
+    pushRefundEntry(d, amt, "admin_refund", already, booking.createdDate);
     // Reflect the refund in payment status without touching booking status.
     d.paymentStatus =
       newRefundTotal >= paid ? "Refunded" : "Partial Payment";
@@ -6430,6 +6463,9 @@ exports.bookingCancelledbyAdmin = async (req, res) => {
     // REFUND LOGIC (#5 — ACCUMULATE, never overwrite)
     // ===============================
     const amt = Number(refundAmount) || 0;
+    // Pending points #10a — the amount actually refunded (after the cap),
+    // used for the WhatsApp + notifications instead of the raw request.
+    let appliedRefund = 0;
     if (amt > 0) {
       const alreadyRefunded = Number(d.refundAmount || 0);
       // #7a — use the payments ledger (actual money received, site visit
@@ -6446,11 +6482,12 @@ exports.bookingCancelledbyAdmin = async (req, res) => {
       const refundableNow = Math.max(0, paid - alreadyRefunded);
       // Cap the NEW refund so the cumulative total never exceeds what was paid.
       const applied = Math.min(amt, refundableNow);
+      appliedRefund = applied;
       const newTotal = alreadyRefunded + applied;
       d.refundAmount = newTotal;
       d.paymentStatus = newTotal >= paid ? "Refunded" : "Partial Payment";
       d.refundedAt = new Date();
-      pushRefundEntry(d, applied, "admin_cancel", alreadyRefunded);
+      pushRefundEntry(d, applied, "admin_cancel", alreadyRefunded, booking.createdDate);
     }
 
     d.cancelApprovedAt = new Date();
@@ -6491,14 +6528,20 @@ exports.bookingCancelledbyAdmin = async (req, res) => {
 
     // 2) Refund confirmation, only when a refund was given alongside the cancel.
     //    #7 — service-aware so DC refunds also get a confirmation.
-    if (c.phone && Number(refundAmount) > 0) {
+    if (amt > 0 && appliedRefund <= 0) {
+      console.warn(
+        "[bookingCancelledbyAdmin] refund requested but nothing refundable — WA refund skipped",
+        { bookingId, requested: amt },
+      );
+    }
+    if (c.phone && appliedRefund > 0) {
       try {
         const refundTpl =
           st === "deep_cleaning"
             ? "dc_refund_confirmation"
             : "hp_refund_confirmation";
         const r = await sendWhatsAppTemplate(c.phone, refundTpl, {
-          bodyParams: [c.name || "there", String(refundAmount)],
+          bodyParams: [c.name || "there", String(appliedRefund)],
         });
         console.log("[bookingCancelledbyAdmin] WA refund sent:", JSON.stringify(r));
       } catch (e) {
@@ -6510,8 +6553,8 @@ exports.bookingCancelledbyAdmin = async (req, res) => {
     // NOTIFICATION
     // ===============================
     const message =
-      refundAmount > 0
-        ? `A refund of Rs.${refundAmount} has been initiated.`
+      appliedRefund > 0
+        ? `A refund of Rs.${appliedRefund} has been initiated.`
         : "Your cancellation request has been approved.";
 
     await notificationSchema.create({
@@ -6533,7 +6576,7 @@ exports.bookingCancelledbyAdmin = async (req, res) => {
         thumbnailTitle: "Lead Cancelled",
         message: `Lead cancelled${
           booking?.customer?.name ? ` for ${booking.customer.name}` : ""
-        }.${refundAmount > 0 ? ` Refund of Rs.${refundAmount} initiated.` : " Decide the refund amount if applicable."}`,
+        }.${appliedRefund > 0 ? ` Refund of Rs.${appliedRefund} initiated.` : " Decide the refund amount if applicable."}`,
         status: "unread",
         created_at: new Date(),
         notifyTo: "admin",
@@ -6603,7 +6646,7 @@ exports.approveCancelRequestAndRefund = async (req, res) => {
       d.refundAmount = newTotal;
       d.paymentStatus = "Refunded";
       d.refundedAt = new Date();
-      pushRefundEntry(d, newTotal - prevTotal, "cancel_approval", prevTotal);
+      pushRefundEntry(d, newTotal - prevTotal, "cancel_approval", prevTotal, booking.createdDate);
     }
     d.hasLeadLocked = cancelRequestedBy === "vendor" ? true : false;
     d.cancelApprovedAt = new Date();
@@ -6693,6 +6736,62 @@ exports.markPendingHiring = async (req, res) => {
       return res
         .status(400)
         .json({ success: false, message: "Quotation not found" });
+    }
+
+    // Pending points #8/#9 — re-check on save that none of the chosen team
+    // members is already on another active project (or on leave) on these
+    // dates. Before, only the app checked, so two hirings could book the same
+    // member for the same day.
+    {
+      const wantDays = Array.from(
+        { length: Math.max(1, Number(noOfDays) || 1) },
+        (_, i) => moment(startDate).add(i, "days").format("YYYY-MM-DD"),
+      );
+      const wantIds = new Set(
+        (teamMembers || []).map((m) => String(m?._id || m?.memberId || m)),
+      );
+      const vendorId = booking?.assignedProfessional?.professionalId;
+      if (vendorId && wantIds.size) {
+        const clashes = await UserBooking.find(
+          {
+            _id: { $ne: booking._id },
+            "assignedProfessional.professionalId": vendorId,
+            "assignedProfessional.hiring.status": "active",
+            "assignedProfessional.hiring.projectDate": { $in: wantDays },
+          },
+          { "assignedProfessional.hiring.teamMember": 1 },
+        ).lean();
+        const busy = new Set();
+        clashes.forEach((b) =>
+          (b?.assignedProfessional?.hiring?.teamMember || []).forEach((tm) => {
+            if (wantIds.has(String(tm.memberId))) busy.add(tm.memberName || String(tm.memberId));
+          }),
+        );
+        let onLeave = [];
+        try {
+          const v = await vendorAuthSchema
+            .findById(vendorId, { team: 1 })
+            .lean();
+          onLeave = (v?.team || [])
+            .filter(
+              (m) =>
+                wantIds.has(String(m._id)) &&
+                (m.markedLeaves || []).some((d) => wantDays.includes(d)),
+            )
+            .map((m) => m.name);
+        } catch (e) {
+          // leave check is best-effort
+        }
+        if (busy.size || onLeave.length) {
+          const names = [...busy, ...onLeave].filter(Boolean).join(", ");
+          return res.status(409).json({
+            success: false,
+            message: `Team not available on the selected dates${
+              names ? ` (${names})` : ""
+            }. Please pick another date or team.`,
+          });
+        }
+      }
     }
 
     const backup = {
@@ -9286,6 +9385,7 @@ exports.updateUserBooking = async (req, res) => {
             incomingRefundAmount - prevRefund,
             "edit",
             prevRefund,
+            booking.createdDate,
           );
         }
       }

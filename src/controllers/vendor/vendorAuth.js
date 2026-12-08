@@ -1591,19 +1591,37 @@ exports.checkVendorAvailabilityRange = async (req, res) => {
     let current = moment(startDate);
     const last = moment(endDate);
 
+    // Pending points #8/#9 — the vendor app now loads ~2 months of dates when
+    // the hiring calendar opens (to grey out days the team is busy), so fetch
+    // every active hiring in the whole window ONCE instead of one query per
+    // day. Per-day results are identical to before.
+    const windowDays = [];
+    {
+      const c = moment(startDate);
+      const end = moment(endDate).add(Math.max(0, Number(daysRequired) - 1), "days");
+      while (c.isSameOrBefore(end) && windowDays.length < 400) {
+        windowDays.push(c.format("YYYY-MM-DD"));
+        c.add(1, "day");
+      }
+    }
+    const windowBookings = await userBooking
+      .find(
+        {
+          "assignedProfessional.professionalId": vendorId,
+          "assignedProfessional.hiring.status": "active",
+          "assignedProfessional.hiring.projectDate": { $in: windowDays },
+        },
+        { "assignedProfessional.hiring": 1 },
+      )
+      .lean();
+
     while (current.isSameOrBefore(last)) {
       const projectDays = [];
       for (let i = 0; i < Number(daysRequired); i++) {
         projectDays.push(current.clone().add(i, "days").format("YYYY-MM-DD"));
       }
-      // find old bookings that overlap these project days
-      const existingBookings = await userBooking
-        .find({
-          "assignedProfessional.professionalId": vendorId,
-          "assignedProfessional.hiring.status": "active",
-          "assignedProfessional.hiring.projectDate": { $in: projectDays },
-        })
-        .lean();
+      // old bookings that overlap these project days
+      const existingBookings = windowBookings;
 
       const busyMemberIds = new Set();
       existingBookings.forEach((booking) => {

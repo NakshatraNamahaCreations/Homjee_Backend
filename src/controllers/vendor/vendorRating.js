@@ -75,7 +75,9 @@ exports.addVendorRating = async (req, res) => {
       bookingId,
       customerId,
       rating,
-      feedback: feedback.trim(),
+      // 1–2 star ratings may come without a comment; feedback.trim() on
+      // undefined crashed with "Something went wrong".
+      feedback: String(feedback || "").trim(),
       isLocked: true,
     });
 
@@ -220,32 +222,16 @@ exports.getVendorOverallRatings = async (req, res) => {
       });
     }
 
-    // Use aggregation to calculate the average rating and count ratings
-    const data = await VendorRating.aggregate([
-      { $match: { vendorId: new mongoose.Types.ObjectId(vendorId) } },
-      {
-        $group: {
-          _id: "$vendorId", // Group by vendorId
-          totalRatings: { $sum: 1 }, // Count of ratings
-          avgRating: { $avg: "$rating" }, // Average rating
-        },
-      },
-    ]);
-
-    if (data.length === 0) {
-      return res.status(404).json({
-        status: "fail",
-        message: "No ratings found for this vendor",
-      });
-    }
-
-    // Response structure
+    // Pending points #7 — average of the vendor's LAST 50 ratings. A vendor
+    // with no ratings yet gets 0.0 (not a 404), so new vendors start at 0.0.
+    const map = await lastNAverages([vendorId]);
+    const r = map[String(vendorId)] || { averageRating: 0, totalRatings: 0 };
     return res.status(200).json({
       status: "success",
       data: {
         vendorId,
-        totalRatings: data[0].totalRatings,
-        averageRating: data[0].avgRating.toFixed(2), // To keep the average rating in 2 decimal points
+        totalRatings: r.totalRatings,
+        averageRating: r.averageRating.toFixed(2),
       },
     });
   } catch (err) {
@@ -254,3 +240,57 @@ exports.getVendorOverallRatings = async (req, res) => {
   }
 };
 
+
+// Pending points #7 — { vendorId: { averageRating, totalRatings } } using
+// each vendor's last `n` ratings (newest first). Vendors with no ratings
+// are simply absent → callers show 0.0.
+async function lastNAverages(ids, n = 50) {
+  const objIds = (ids || [])
+    .filter((id) => mongoose.Types.ObjectId.isValid(String(id)))
+    .map((id) => new mongoose.Types.ObjectId(String(id)));
+  if (!objIds.length) return {};
+  const rows = await VendorRating.aggregate([
+    { $match: { vendorId: { $in: objIds } } },
+    { $sort: { createdAt: -1, _id: -1 } },
+    { $group: { _id: "$vendorId", ratings: { $push: "$rating" } } },
+    { $project: { last: { $slice: ["$ratings", n] } } },
+    {
+      $project: {
+        averageRating: { $avg: "$last" },
+        totalRatings: { $size: "$last" },
+      },
+    },
+  ]);
+  const out = {};
+  for (const r of rows) {
+    out[String(r._id)] = {
+      averageRating: Number(r.averageRating || 0),
+      totalRatings: Number(r.totalRatings || 0),
+    };
+  }
+  return out;
+}
+
+// GET /api/ratings/average-ratings?ids=a,b,c  → last-50 average per vendor.
+exports.getVendorsAverageRatings = async (req, res) => {
+  try {
+    const ids = String(req.query.ids || "")
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .slice(0, 500);
+    const map = await lastNAverages(ids);
+    const data = {};
+    for (const id of ids) {
+      const r = map[id] || { averageRating: 0, totalRatings: 0 };
+      data[id] = {
+        averageRating: parseFloat(r.averageRating.toFixed(2)),
+        totalRatings: r.totalRatings,
+      };
+    }
+    return res.json({ status: "success", data });
+  } catch (err) {
+    console.error("getVendorsAverageRatings error:", err);
+    return res.status(500).json({ status: "error", message: "Server error" });
+  }
+};

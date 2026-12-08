@@ -115,7 +115,7 @@ async function sendToTokens(tokens, payload) {
   if (!unique.length) return { sent: 0, invalidTokens: [] };
   if (!ensureInit()) return { sent: 0, invalidTokens: [] };
 
-  const channelId = payload.channelId || "lead-alerts-v4";
+  const channelId = payload.channelId || "lead-alerts-v5";
 
   const message = {
     tokens: unique,
@@ -134,7 +134,7 @@ async function sendToTokens(tokens, payload) {
         // Custom Ola/Uber-style urgent tune bundled at
         // android/app/src/main/res/raw/lead_alert.wav. On Android O+ the
         // channel's sound wins, so the app's channel must also use lead_alert.
-        sound: "lead_alert",
+        sound: "lead_alert_v2",
         notificationPriority: "PRIORITY_HIGH",
       },
     },

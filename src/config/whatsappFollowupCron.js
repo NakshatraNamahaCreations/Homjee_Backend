@@ -442,7 +442,15 @@ function buildQuery(rule, notBefore, notAfter) {
     isDismmised: { $ne: true },
     "bookingDetails.status": "Pending",
     [`waFollowups.${rule.id}`]: { $ne: true },
-    createdDate: { $gte: notBefore, $lte: notAfter },
+    // Anchor = enquiryRefreshedAt when a returning customer reused the
+    // enquiry, otherwise the original createdDate.
+    $or: [
+      { enquiryRefreshedAt: { $gte: notBefore, $lte: notAfter } },
+      {
+        enquiryRefreshedAt: { $exists: false },
+        createdDate: { $gte: notBefore, $lte: notAfter },
+      },
+    ],
   };
 }
 
@@ -467,7 +475,7 @@ function anchorTime(rule, b) {
     const d = b?.assignedProfessional?.startedDate;
     return d ? moment(d).valueOf() : null;
   }
-  const c = b?.createdDate || b?.createdAt;
+  const c = b?.enquiryRefreshedAt || b?.createdDate || b?.createdAt;
   return c ? new Date(c).getTime() : null;
 }
 
@@ -517,7 +525,13 @@ async function runRule(rule) {
           `[waFollowup] ${rule.id} -> ${phone} (${b?.bookingDetails?.booking_id})`,
         );
       } else {
-        console.warn(`[waFollowup] ${rule.id} not sent to ${phone}:`, r?.reason);
+        // Log the full Finbite answer so a rejected template (not approved,
+        // wrong variable count, wrong language) is visible in the Render logs.
+        console.warn(
+          `[waFollowup] ${rule.id} (${rule.template}) not sent to ${phone}:`,
+          r?.reason,
+          JSON.stringify(r?.data || r?.error || r || {}).slice(0, 500),
+        );
       }
     } catch (e) {
       console.error(`[waFollowup] ${rule.id} failed for ${b._id}:`, e?.message);
@@ -525,15 +539,30 @@ async function runRule(rule) {
   }
 }
 
+// Pending points #10b — the cron was started from BOTH server.js and app.js,
+// so two schedulers ran every minute and could send the same follow-up twice
+// (both read the booking before either marked it sent). Start once only, and
+// never let a slow tick overlap the next one.
+let started = false;
+let ticking = false;
+
 function startWhatsappFollowupCron() {
+  if (started) return;
+  started = true;
   try {
     cron.schedule("* * * * *", async () => {
-      for (const rule of RULES) {
-        try {
-          await runRule(rule);
-        } catch (e) {
-          console.error(`[waFollowup] rule ${rule.id} tick error:`, e?.message);
+      if (ticking) return;
+      ticking = true;
+      try {
+        for (const rule of RULES) {
+          try {
+            await runRule(rule);
+          } catch (e) {
+            console.error(`[waFollowup] rule ${rule.id} tick error:`, e?.message);
+          }
         }
+      } finally {
+        ticking = false;
       }
     });
     console.log("[waFollowup] cron started —", RULES.length, "rule(s)");

@@ -446,6 +446,12 @@ const DeepCleaningPackage = require("../../models/products/DeepCleaningPackage")
 const { CATALOG, isValidCombo } = require("../../data/deepCleaningCatalog");
 const City = require("../../models/city/City.js");
 const CleaningCatalogConfig = require("../../models/servicePackage/CleaningCatalogConfig");
+const {
+  getCurrentCityIds,
+  pickCityConfig,
+  cityKey,
+} = require("../../helpers/dcCityConfig");
+const { canonicalizeCity } = require("../../helpers/serviceCity");
 
 /* ===================== HELPERS ===================== */
 
@@ -1060,6 +1066,24 @@ exports.upsertPackageCityConfig = async (req, res) => {
       });
     }
 
+    // Pending points #3 — drop stale entries for the SAME city under another
+    // (deleted) city id, so only the price just saved is left for this city.
+    const thisCityKey = cityKey(payload.city);
+    const staleIds = (deepDoc.cityConfigs || [])
+      .filter(
+        (c) =>
+          String(c.cityId) !== String(payload.cityId) &&
+          cityKey(c.city) === thisCityKey,
+      )
+      .map((c) => c.cityId);
+    if (staleIds.length) {
+      deepDoc = await DeepCleaningPackage.findByIdAndUpdate(
+        id,
+        { $pull: { cityConfigs: { cityId: { $in: staleIds } } } },
+        { new: true, session },
+      );
+    }
+
     // -------------------------------------------------
     // 2) Update CleaningCatalogConfig
     // -------------------------------------------------
@@ -1132,6 +1156,17 @@ exports.upsertPackageCityConfig = async (req, res) => {
     } else {
       configDoc.data[category][packageIndex].cityConfigs.push(catalogCityPayload);
     }
+
+    // Pending points #3i — remove stale same-city entries (deleted city ids)
+    // so the website, which takes the first entry for the city, can only
+    // ever see the price just saved.
+    configDoc.data[category][packageIndex].cityConfigs = configDoc.data[
+      category
+    ][packageIndex].cityConfigs.filter(
+      (c) =>
+        String(c.cityId) === String(cityId) ||
+        cityKey(c.city) !== cityKey(payload.city),
+    );
 
     // VERY IMPORTANT for Mixed type
     configDoc.markModified("data");
@@ -1333,20 +1368,55 @@ exports.getPackagesByCityNameFlat = async (req, res) => {
       return res.status(400).json({ success: false, message: "city is required" });
     }
 
-    const cityNorm = String(city).trim().toLowerCase();
+    // Pending points #2/#3ii — Create Lead / Edit Enquiry load DC packages
+    // here. The old exact-name match found nothing for "Bangalore" /
+    // "Pimpri-Chinchwad" etc., and returned EVERY same-name entry (stale
+    // entries of a deleted city included), so packages and prices were
+    // missing or wrong. Now: alias-aware, one row per package, using the
+    // same entry the website shows (see helpers/dcCityConfig).
+    const currentIds = await getCurrentCityIds();
+    const packages = await DeepCleaningPackage.find({}).lean();
 
-    // Match packages where any cityConfigs.city equals the provided city (case-insensitive)
-    const filter = { "cityConfigs.city": { $regex: `^${cityNorm}$`, $options: "i" } };
+    // The website prices come from CleaningCatalogConfig — use it as the
+    // fallback so admin and website always show the same price.
+    const catalogByPkg = new Map();
+    try {
+      const cat = await CleaningCatalogConfig.findOne({
+        serviceType: "deep_cleaning",
+      }).lean();
+      for (const items of Object.values(cat?.data || {})) {
+        if (!Array.isArray(items)) continue;
+        for (const it of items) {
+          if (it?.packageId) catalogByPkg.set(String(it.packageId), it);
+        }
+      }
+    } catch (e) {
+      // catalog is only a fallback
+    }
 
-    const totalPackages = await DeepCleaningPackage.countDocuments(filter);
-    const packages = await DeepCleaningPackage.find(filter).lean();
+    const flat = [];
+    for (const pkg of packages) {
+      const pkgCfg = pickCityConfig(pkg.cityConfigs, city, currentIds);
+      const catItem = catalogByPkg.get(String(pkg._id));
+      const catCfg = pickCityConfig(catItem?.cityConfigs, city, currentIds);
+      if (!pkgCfg && !catCfg) continue;
 
-    const flat = packages.flatMap((pkg) => {
-      const cfgs = (pkg.cityConfigs || []).filter(
-        (c) => String(c.city).trim().toLowerCase() === cityNorm,
-      );
+      // Prefer the package entry when it belongs to a live city (that is
+      // what the admin Product page saves); otherwise the catalog entry.
+      const pkgLive = pkgCfg && currentIds.has(String(pkgCfg.cityId));
+      const useCat = !pkgLive && catCfg;
+      const cfg = useCat
+        ? {
+            cityId: catCfg.cityId,
+            city: catCfg.city,
+            totalAmount: catCfg.price,
+            coinsForVendor: catCfg.coinsForVendor,
+            teamMembers: catCfg.teamMembers,
+            durationMinutes: catCfg.duration,
+          }
+        : pkgCfg;
 
-      return cfgs.map((cfg) => ({
+      flat.push({
         _id: pkg._id,
         category: pkg.category,
         subcategory: pkg.subcategory,
@@ -1356,18 +1426,25 @@ exports.getPackagesByCityNameFlat = async (req, res) => {
         updatedAt: pkg.updatedAt,
 
         cityId: cfg.cityId,
-        city: cfg.city,
-        totalAmount: cfg.totalAmount,
-        coinsForVendor: cfg.coinsForVendor,
-        teamMembers: cfg.teamMembers,
-        durationMinutes: cfg.durationMinutes,
-      }));
-    });
+        city: canonicalizeCity(cfg.city) || cfg.city,
+        totalAmount: Number(cfg.totalAmount ?? cfg.price ?? 0),
+        coinsForVendor: Number(cfg.coinsForVendor ?? 0),
+        teamMembers: Number(cfg.teamMembers ?? 0),
+        durationMinutes: Number(cfg.durationMinutes ?? cfg.duration ?? 0),
+      });
+    }
+
+    flat.sort(
+      (a, b) =>
+        String(a.category).localeCompare(String(b.category)) ||
+        String(a.subcategory).localeCompare(String(b.subcategory)) ||
+        String(a.service || "").localeCompare(String(b.service || "")),
+    );
 
     return res.json({
       success: true,
       data: flat,
-      total: totalPackages,
+      total: flat.length,
       returned: flat.length,
     });
   } catch (err) {
