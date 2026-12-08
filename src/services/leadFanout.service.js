@@ -151,7 +151,7 @@ async function fanOutLeadToEligibleVendors(booking) {
       await sendPushToVendors(pushVendorIds, {
         title: "New Lead Available 🔔",
         body: `A new ${serviceLabel} lead is waiting. Open the app to respond.`,
-        channelId: "lead-alerts-v5",
+        channelId: "lead-alerts-v6",
         data: {
           type: "LEAD",
           bookingId: String(bookingId),

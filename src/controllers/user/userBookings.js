@@ -623,7 +623,7 @@ const storeVendorPaymentNotification = async ({
       await sendPushToVendors([String(vendorId)], {
         title: "Payment Received 💰",
         body: msg,
-        channelId: "payment-alerts-v1",
+        channelId: "payment-alerts-v2",
         data: {
           type: "PAYMENT",
           bookingId: String(bookingUniqueId),

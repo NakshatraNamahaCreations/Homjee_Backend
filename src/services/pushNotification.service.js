@@ -115,7 +115,10 @@ async function sendToTokens(tokens, payload) {
   if (!unique.length) return { sent: 0, invalidTokens: [] };
   if (!ensureInit()) return { sent: 0, invalidTokens: [] };
 
-  const channelId = payload.channelId || "lead-alerts-v5";
+  const channelId = payload.channelId || "lead-alerts-v6";
+  // Each channel plays the app's own bundled tone (res/raw), never the
+  // phone's default sound. Must match the vendor app's MainApplication.kt.
+  const sound = /^payment-alerts/.test(channelId) ? "payment_alert" : "lead_alert_v3";
 
   const message = {
     tokens: unique,
@@ -131,10 +134,9 @@ async function sendToTokens(tokens, payload) {
       priority: "high",
       notification: {
         channelId, // must match the channel created in the app (with sound)
-        // Custom Ola/Uber-style urgent tune bundled at
-        // android/app/src/main/res/raw/lead_alert.wav. On Android O+ the
-        // channel's sound wins, so the app's channel must also use lead_alert.
-        sound: "lead_alert_v2",
+        // App-bundled tone (android/app/src/main/res/raw). On Android O+ the
+        // channel's sound wins; this covers older Android versions.
+        sound,
         notificationPriority: "PRIORITY_HIGH",
       },
     },

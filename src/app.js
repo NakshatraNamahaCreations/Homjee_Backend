@@ -67,7 +67,7 @@ app.get("/api/push-status", async (req, res) => {
       sent = await sendPushToVendors([String(req.query.vendorId)], {
         title: "Test push ✅",
         body: "Backend → FCM test. If you see this, push works.",
-        channelId: "lead-alerts-v5",
+        channelId: "lead-alerts-v6",
         data: { type: "TEST" },
       });
     }
